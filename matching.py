@@ -233,12 +233,39 @@ def _title_signals(text: str) -> int:
 
 def _artist_signals(text: str) -> int:
     outside = _BRACKETS.sub(' ', text)
-    return int(',' in outside) + int(bool(re.search(r'\s(?:feat\.?|ft\.?)\s', outside, re.I)))
+    return (int(',' in outside) + int(bool(re.search(r'\s(?:feat\.?|ft\.?)\s', outside, re.I)))
+            + int(bool(re.search(r'\s(?:x|vs\.?)\s', outside, re.I))))       # "SMP X CHAMOS"
+
+
+def _looks_like_alias(text: str) -> bool:
+    """Weak hint: one token in capitals or with digits/symbols ("BRG", "7CDS", "T!M") is usually an artist."""
+    words = text.split()
+    return len(words) == 1 and len(words[0]) <= 8 and (words[0].isupper() or not words[0].isalpha())
+
+
+_TITLE_WORDS = {'a', 'an', 'the', 'of', 'to', 'in', 'on', 'my', 'me', 'you', 'your', 'it', 'its', 'is', 'i',
+                'we', 'all', 'about', 'with', 'for', 'be', 'do', 'dont', 'not', 'up', 'out', 'love', 'what'}
+
+
+def _sounds_like_title(text: str) -> bool:
+    """Weak hint: everyday words ("It's a Game", "Step To It") belong to titles more than to artist names."""
+    return bool(set(norm(text).split()) & _TITLE_WORDS)
+
+
+def read_list_text(path) -> str:
+    """Text of a list file as Notepad may have saved it: UTF-8, UTF-16 or Turkish ANSI."""
+    data = Path(path).read_bytes()
+    if data[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return data.decode('utf-16', errors='replace')
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return data.decode('cp1254', errors='replace')
 
 
 def _split_lines(path: Path) -> list[tuple[int, list[str], bool]]:
     rows = []
-    for number, raw in enumerate(Path(path).read_text(encoding='utf-8-sig').splitlines(), 1):
+    for number, raw in enumerate(read_list_text(path).splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
@@ -283,7 +310,7 @@ def _duration_seconds(value: str, header: str) -> float | None:
 def parse_csv(path) -> list[Track]:
     """Exportify / spreadsheet CSV: columns are found by header name; duration enables length checks."""
     import csv
-    text = Path(path).read_text(encoding='utf-8-sig')
+    text = read_list_text(path)
     try:
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=',;\t')
     except csv.Error:
@@ -332,27 +359,107 @@ def _fix_ocr_word(word: str) -> str:
     return word
 
 
-def tracklist_from_ocr(lines) -> list[str]:
-    """Turn OCR'd tracklist lines into "Artist - Title" lines.
+_INVISIBLE = re.compile('[\u200b-\u200f\u2060-\u2064\ufeff\u00ad]')
+_TEXT_CHARS = str.maketrans({'‘': "'", '’': "'", '´': "'", '`': "'", '–': '-', '—': '-', '\u00a0': ' '})
 
-    Timestamps, numbering and stray digit fragments are dropped; "Title by Artist"
-    (YouTube / 1001Tracklists style) is turned around. Lines that already contain
-    " - " are kept as they are and the column order is detected later.
-    """
-    result = []
-    for raw in lines:
-        line = ' '.join(str(raw).translate(_OCR_CHARS).split())
-        line = _TIMESTAMP.sub('', line)
-        line = _NUMBERED.sub('', line)
-        if sum(c.isalpha() for c in line) < 3:
-            continue
+
+def _clean_line(raw, ocr: bool):
+    """One list line without timestamps, numbering and invisible characters; (line, certain_order) or None."""
+    text = _INVISIBLE.sub('', str(raw)).translate(_OCR_CHARS if ocr else _TEXT_CHARS)
+    line = _NUMBERED.sub('', _TIMESTAMP.sub('', ' '.join(text.split())))
+    if sum(c.isalpha() for c in line) < 3:
+        return None
+    if ocr:
         line = re.sub(r"[\w']+", lambda m: _fix_ocr_word(m.group(0)), line)
-        if not _SEPARATOR.search(line):
-            parts = re.split(r'\s+by\s+', line)
-            if len(parts) >= 2 and parts[-1].strip() and ' by '.join(parts[:-1]).strip():
-                line = f"{parts[-1].strip()} - {' by '.join(parts[:-1]).strip()}"
-        result.append(line)
-    return result
+    if _SEPARATOR.search(line):
+        return line, False
+    parts = re.split(r'\s+by\s+', line)
+    if len(parts) >= 2 and parts[-1].strip() and ' by '.join(parts[:-1]).strip():
+        return f"{parts[-1].strip()} - {' by '.join(parts[:-1]).strip()}", True     # "Title by Artist"
+    if line.count('-') == 1:
+        left, right = (p.strip() for p in line.split('-'))
+        if len(left) >= 2 and len(right) >= 2:
+            return f'{left} - {right}', False                                       # "J cole-G.O.M.D"
+    return line, False
+
+
+def normalize_tracklist(lines, ocr: bool = False) -> tuple[list[str], list[int]]:
+    """Pasted or OCR'd list → ("Artist - Title" lines, 1-based numbers of lines whose order was guessed).
+
+    Copied tracklists often mix "Title - Artist" and "Artist - Title". Each line is
+    oriented on its own: brackets and mix words mark the title, credit lists and
+    "feat./x/vs" the artist. A line without such hints uses a name that another line
+    shows to be an artist, then the list's majority; those guesses are reported.
+    """
+    rows = []
+    for raw in lines:
+        cleaned = _clean_line(raw, ocr)
+        if cleaned:
+            rows.append(cleaned)
+    plans = []
+    for line, certain in rows:
+        parts = [p.strip() for p in _SEPARATOR.split(line)]
+        if len(parts) < 2:
+            plans.append((line, parts, None))
+            continue
+        if certain:
+            plans.append((line, parts, 'artist_title'))
+            continue
+        title_first = _title_signals(' - '.join(parts[:-1])) + _artist_signals(parts[-1])
+        artist_first = _title_signals(' - '.join(parts[1:])) + _artist_signals(parts[0])
+        if len(parts) > 2:
+            title_first += is_version_descriptor(parts[-2])
+            artist_first += is_version_descriptor(parts[-1])
+        order = None if title_first == artist_first else (
+            'title_artist' if title_first > artist_first else 'artist_title')
+        plans.append((line, parts, order))
+
+    def credits(text):
+        return {norm(name) for name in split_credits(text)[0]}
+
+    known = set()
+    votes = {'artist_title': 0, 'title_artist': 0}
+    for _line, parts, order in plans:
+        if order:
+            votes[order] += 1
+            known |= credits(parts[0] if order == 'artist_title' else parts[-1])
+    majority = 'title_artist' if votes['title_artist'] > votes['artist_title'] else 'artist_title'
+
+    result, guessed = [], []
+    for line, parts, order in plans:
+        if len(parts) < 2:
+            result.append(line)
+            continue
+        if order is None:
+            if credits(parts[0]) & known:
+                order = 'artist_title'
+            elif credits(parts[-1]) & known:
+                order = 'title_artist'
+            else:
+                first, last = parts[0], parts[-1]
+                artist_first = _looks_like_alias(first) + _sounds_like_title(last)
+                title_first = _looks_like_alias(last) + _sounds_like_title(first)
+                order = (majority if artist_first == title_first
+                         else 'artist_title' if artist_first > title_first else 'title_artist')
+                guessed.append(len(result) + 1)
+        if order == 'title_artist':
+            result.append(f"{parts[-1]} - {' - '.join(parts[:-1])}")
+        else:
+            result.append(f"{parts[0]} - {' - '.join(parts[1:])}")
+    return result, guessed
+
+
+def swap_line(line: str) -> str:
+    """Exchange the two sides of "A - B" (artist and title)."""
+    parts = [p.strip() for p in _SEPARATOR.split(line)]
+    if len(parts) < 2:
+        return line
+    return f"{parts[-1]} - {' - '.join(parts[:-1])}"
+
+
+def tracklist_from_ocr(lines) -> list[str]:
+    """OCR'd tracklist lines as "Artist - Title" lines (see normalize_tracklist)."""
+    return normalize_tracklist(lines, ocr=True)[0]
 
 
 def detect_layout(path) -> str:
@@ -450,6 +557,12 @@ def queries(track: Track, limit: int = 6) -> list[str]:
         text = ' '.join(words)
         if len(words) >= 2 or len(text) >= 5:
             plans.append(text)
+    if not plans:
+        # The whole title is a mix name or a single letter ("(JDope & YLMRN Edit)", "X - Flying Saucer"):
+        # search everything that was typed rather than nothing.
+        everything = _query_words(track.artist) + _query_words(track.title)
+        if len(everything) >= 2 or len(' '.join(everything)) >= 3:
+            plans.append(' '.join(everything))
     unique = list(dict.fromkeys(q for q in plans if q))
     return unique[:max(1, limit)]
 

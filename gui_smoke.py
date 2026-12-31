@@ -13,7 +13,8 @@ from engine import Engine
 from matching import Candidate
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
-from playlist_app import STYLE, ImportDialog, OcrDialog, Window, Worker
+from matching import swap_line
+from playlist_app import STYLE, ImportDialog, ListDialog, OcrDialog, Window, Worker
 from store import Store
 
 HERE = Path(__file__).parent
@@ -69,6 +70,170 @@ with tempfile.TemporaryDirectory() as folder:
     assert window.toggle_button.text() == 'Duraklat'
     assert 'şüpheli' in window.table.item(0, 4).text()
     assert window.table.item(3, 0).text().startswith('Bulunamadı · 1 sa ')
+
+    # A refresh must not move the playlist menu, also when a playlist is added
+    long = store.snapshot()
+    long['jobs'] = [dict(long['jobs'][0])] + [dict(long['jobs'][0], id=f'x{i}', name=f'Liste {i}') for i in range(60)]
+    window.receive(long)
+    app.processEvents()
+    bar = window.jobs.verticalScrollBar()
+    assert bar.maximum() > 20
+    bar.setValue(bar.maximum() - 5)
+    position = bar.value()
+    window.receive(long)
+    app.processEvents()
+    assert bar.value() == position, 'menu jumped on refresh'
+    window.receive(dict(long, jobs=long['jobs'] + [dict(long['jobs'][0], id='new', name='Yeni')]))
+    app.processEvents()
+    assert bar.value() == position, 'menu jumped when a playlist was added'
+    assert window.job_id == job
+    window.receive(store.snapshot())
+    app.processEvents()
+
+    # A silent worker is shown instead of the last "connected"
+    received, window.received_at = window.received_at, time.time() - 600
+    window.update_clock()
+    assert window.connection.text().startswith('⚠') or '10 dakika' in window.connection.toolTip()
+    window.received_at = received
+    window.update_clock()
+
+    # Unexpected errors (locked database …) are logged and the worker goes on
+    import sqlite3
+    import playlist_app
+    calls = []
+
+    class FlakyStore(Store):
+        def snapshot(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError('database is locked')
+            return super().snapshot()
+
+    class IdleEngine:
+        connected = True
+
+        def __init__(self, store, config): pass
+
+        def tick(self): pass
+
+    originals = playlist_app.Store, playlist_app.Engine
+    playlist_app.Store, playlist_app.Engine = FlakyStore, IdleEngine
+    flaky = Worker(root, {})
+    flaky.start()
+    deadline = time.time() + 15
+    while len(calls) < 3 and time.time() < deadline:
+        time.sleep(0.1)
+    alive = flaky.isRunning()
+    flaky.requestInterruption()
+    assert flaky.wait(8000) and alive and len(calls) >= 3, 'worker did not survive an error'
+    playlist_app.Store, playlist_app.Engine = originals
+    log = (root / 'logs' / 'app-error.log').read_text(encoding='utf-8')
+    assert 'database is locked' in log and 'snapshot' in log
+
+    # Dropped files: the dialog opens after the drop, and the new playlist is shown
+    from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from PySide6.QtWidgets import QDialog
+    import playlist_app as module
+    opened = []
+
+    def accept(dialog):
+        opened.append((type(dialog).__name__, dialog.name.text(), dialog.ok.isEnabled()))
+        return QDialog.DialogCode.Accepted
+
+    executes = module.ImportDialog.exec, module.ListDialog.exec
+    module.ImportDialog.exec = module.ListDialog.exec = accept
+    for name, text in (('duz.txt', 'A Band - One\n'), ('tiresiz.txt', 'One by A Band\nTwo by B Band\n')):
+        (root / name).write_text(text, encoding='utf-8')
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(root / name))])
+        before = len(opened)
+        app.sendEvent(window, QDragEnterEvent(QPoint(50, 50), Qt.DropAction.CopyAction, mime,
+                                              Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        app.sendEvent(window, QDropEvent(QPointF(50, 50), Qt.DropAction.MoveAction | Qt.DropAction.CopyAction, mime,
+                                         Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+        assert len(opened) == before, 'dialog opened inside the drop'
+        deadline = time.time() + 5
+        while len(opened) == before and time.time() < deadline:
+            app.processEvents()
+    module.ImportDialog.exec, module.ListDialog.exec = executes
+    assert opened == [('ImportDialog', 'duz', True), ('ListDialog', 'tiresiz', True)], opened
+    # This worker never runs, like one that is busy or stopped: lists must appear all the same.
+    names = [j['name'] for j in store.rows('SELECT name FROM jobs ORDER BY created')]
+    assert names[-2:] == ['duz', 'tiresiz'] and not commands(worker), names
+    assert window.jobs.currentRow() == window.jobs.count() - 1 and window.job_title.text() == 'tiresiz'
+    for i in range(40):
+        store.db.execute('INSERT INTO jobs(id,name,folder,source,mode,status,created,layout) VALUES(?,?,?,?,?,?,?,?)',
+                         (f'many{i}', f'Liste {i}', f'f{i}', '', 'fast', 'paused', time.time(), ''))
+    store.db.commit()
+    window.receive(store.snapshot())
+    app.processEvents()
+    window.jobs.verticalScrollBar().setValue(0)
+    stale = store.snapshot()
+    window.add_playlist({'source': str(root / 'duz.txt'), 'layout': 'artist_title', 'name': 'En yeni'})
+    app.processEvents()
+    bar = window.jobs.verticalScrollBar()
+    assert bar.maximum() > 10 and bar.value() == bar.maximum(), 'new playlist is not scrolled into view'
+    assert window.job_title.text() == 'En yeni'
+    window.receive(stale)
+    assert window.job_title.text() == 'En yeni', 'an older snapshot removed the new playlist'
+    window.toggle_button.click()
+    assert store.one("SELECT status FROM jobs WHERE name='En yeni'")['status'] == 'active'
+    assert window.toggle_button.text() == 'Duraklat' and not commands(worker)
+    # Shift-select several playlists and pause / start them together
+    from PySide6.QtTest import QTest
+    store.execute("UPDATE jobs SET status='active' WHERE id LIKE 'many%'")
+    window.receive(store.snapshot())
+    window.jobs.scrollToTop()
+    rows = [i for i in range(window.jobs.count()) if str(window.jobs.item(i).data(Qt.ItemDataRole.UserRole)).startswith('many')][:4]
+
+    def click(row, modifier=Qt.KeyboardModifier.NoModifier, button=Qt.MouseButton.LeftButton):
+        QTest.mouseClick(window.jobs.viewport(), button, modifier, window.jobs.visualItemRect(window.jobs.item(row)).center())
+
+    click(rows[0])
+    click(rows[3], Qt.KeyboardModifier.ShiftModifier)
+    click(rows[1], button=Qt.MouseButton.RightButton)
+    window.receive(store.snapshot())
+    assert len(window.jobs.selectedItems()) == 4, 'selection lost'
+    window.receive(dict(store.snapshot(), jobs=store.snapshot()['jobs'] + [dict(store.snapshot()['jobs'][0], id='extra')]))
+    assert len(window.jobs.selectedItems()) == 4, 'selection lost when a playlist was added'
+    window.receive(store.snapshot())
+    menu = window.context_menu()
+    assert [(a.text(), a.isEnabled()) for a in menu.actions()] == [('Seçilenleri duraklat (4)', True), ('Seçilenleri başlat (0)', False)]
+    menu.actions()[0].trigger()
+    assert store.one("SELECT COUNT(*) n FROM jobs WHERE id LIKE 'many%' AND status='paused'")['n'] == 4
+    assert store.one("SELECT COUNT(*) n FROM jobs WHERE id LIKE 'many%' AND status='active'")['n'] == 36
+    window.context_menu().actions()[1].trigger()
+    assert store.one("SELECT COUNT(*) n FROM jobs WHERE id LIKE 'many%' AND status='active'")['n'] == 40
+    click(rows[2])
+    assert window.context_menu().actions()[0].text() == 'Duraklat' and len(window.context_menu().actions()) > 5
+    for row in store.rows('SELECT id FROM jobs WHERE id!=?', (job,)):
+        store.remove_job(row['id'])
+    window.job_id = job
+    window.receive(store.snapshot())
+    assert window.job_id == job
+
+    # A click is visible at once, before the worker has done anything
+    window.table.selectRow(2)
+    app.processEvents()
+    window.detail.choice('skip_track')
+    assert window.table.item(2, 0).text() == '⏳ Atlanıyor…' and 'Atlanıyor' in window.detail.status.text()
+    assert not window.detail.skip.isEnabled() and window.footer.text().startswith('⏳ 1 işleminiz sırada')
+    window.action('retry')
+    assert '⏳ Yeniden arama' in window.jobs.item(0).text() and not window.retry_button.isEnabled()
+    window.receive(store.snapshot())                    # a refresh in between must not hide it
+    assert window.table.item(2, 0).text() == '⏳ Atlanıyor…'
+    assert [a for a, _ in commands(worker)] == ['skip_track', 'retry']
+    worker.handled.emit()
+    worker.handled.emit()
+    window.receive(store.snapshot())
+    assert window.table.item(2, 0).text() == 'Seçim bekliyor' and not window.pending and window.detail.skip.isEnabled()
+    window.toggle_button.click()
+    assert window.table.item(3, 0).text() == 'Bulunamadı · duraklatıldı'
+    window.toggle_button.click()
+    assert window.table.item(3, 0).text().startswith('Bulunamadı · 1 sa')
+    window.detail.show_track(None)
+    window.table.clearSelection()
 
     # Filter chip → only the track that needs a decision
     window.set_filter('attention')
@@ -152,6 +317,27 @@ with tempfile.TemporaryDirectory() as folder:
     dialog.text.setPlainText('Marius Acke - Tell Me\nBe Real Kolter')
     assert not dialog.ok.isEnabled() and 'ayırıcısı olmayan satır: 2' in dialog.summary.text()
     dialog.reject()
+    # Pasted text with timestamps, invisible characters and mixed column order.
+    pasted = ('0:00 Tresor (Extended Mix) - Magic Flowers, Beni Hana\n3:58 Devotion - Lance Savali\n'
+              '14:25 \u2060Chave (Original Mix) - Lance Savali\n23:03 Hackney 2001 - Red Room\n')
+    listed = ListDialog(parent=window, text=pasted)
+    assert listed.lines()[0] == 'Magic Flowers, Beni Hana - Tresor (Extended Mix)'
+    assert listed.lines()[2] == 'Lance Savali - Chave (Original Mix)' and listed.guessed == [4]
+    assert len(listed.text.extraSelections()) == 1 and listed.ok.isEnabled()
+    assert 'tahmin' in listed.summary.text()
+    cursor = listed.text.textCursor()
+    cursor.movePosition(cursor.MoveOperation.End)
+    listed.text.setTextCursor(cursor)
+    flipped = swap_line(listed.lines()[3])
+    listed.swap_selected()
+    assert listed.lines()[3] == flipped and listed.guessed == [] and not listed.text.extraSelections()
+    listed.grab().save(str(HERE / 'list-preview.png'))
+    listed.reject()
+    empty = ListDialog(parent=window)
+    empty.text.setPlainText('1. Prospa – Don’t Stop\nJ cole-G.O.M.D (NOG REMIX)')
+    empty.tidy()
+    assert empty.lines() == ["Prospa - Don't Stop", 'J cole - G.O.M.D (NOG REMIX)']
+    empty.reject()
     if os.name == 'nt':
         real = OcrDialog(image, window)
         wait(real)

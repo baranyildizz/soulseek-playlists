@@ -12,8 +12,9 @@ import xml.etree.ElementTree as ET
 
 from audio import NO_CUTOFF, digest, find_ffmpeg, read_track_number, spectral_cutoff, validate_audio
 from engine import Engine
-from matching import (Candidate, Track, build_spec, detect_layout, extract_candidates, mismatch_html, parse_tracks,
-                      quality, queries, score_candidate, tracklist_from_ocr)
+from matching import (Candidate, Track, build_spec, detect_layout, extract_candidates, mismatch_html,
+                      normalize_tracklist, parse_tracks, quality, queries, score_candidate, swap_line,
+                      tracklist_from_ocr)
 from slskd_api import ApiError
 from store import Store
 
@@ -129,6 +130,10 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(queries(Track('Felipe Gordon', 'The Semimodular Bird of J...'))[0], 'Felipe Gordon Semimodular Bird')
         self.assertNotIn('Tim Deluxe', queries(Track('Tim Deluxe', 'JAS')))     # no artist-only floods
 
+    def test_names_without_searchable_words_still_get_a_query(self):
+        self.assertEqual(queries(Track('WLTP', '(JDope & YLMRN Edit)')), ['WLTP JDope YLMRN Edit'])
+        self.assertEqual(queries(Track('DB', 'X - Flying Saucer')), ['DB Flying Saucer'])
+
     def test_spec_parts(self):
         spec = build_spec(Track('Prospa, RAHH', 'This Rhythm (feat. RAHH)'))
         self.assertEqual((spec.core, spec.version, spec.credits), ('this rhythm', None, ('prospa', 'rahh')))
@@ -148,6 +153,14 @@ class MatchingTests(unittest.TestCase):
             self.assertEqual(detect_layout(path), 'artist_title')
             path.write_text('01. Prospa – Don’t Stop\n# comment\n', encoding='utf-8')
             self.assertEqual(parse_tracks(path, 'artist_title')[0].artist, 'Prospa')
+
+    def test_list_files_saved_by_notepad(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'liste.txt'
+            for encoding in ('utf-8', 'utf-8-sig', 'utf-16', 'cp1254'):
+                path.write_text('Şebnem Ferah - Çakıl Taşları\n', encoding=encoding)
+                track = parse_tracks(path)[0]
+                self.assertEqual((track.artist, track.title), ('Şebnem Ferah', 'Çakıl Taşları'), encoding)
 
     def test_csv_import_with_duration(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -187,6 +200,44 @@ class MatchingTests(unittest.TestCase):
             'DJ Spen, Ann Nesby - I Feel (Paul Adam Remix)',
             "Prospa - Don't Stop",
             'Ben E. King - Stand by Me'])
+
+    def test_pasted_tracklist_with_mixed_order(self):
+        # Copied from a YouTube description: timestamps, invisible word joiners, both column orders.
+        pasted = '''0:00 Tresor (Extended Mix) - Magic Flowers, Beni Hana
+3:58 Devotion - Lance Savali
+10:55 J cole-G.O.M.D (NOG REMIX)
+14:25 \u2060Chave (Original Mix) - Lance Savali
+17:05 \u2060It's a Game - Kristin Velvet
+23:03 7CDS - Somewhere
+26:40 Jack Marlow - Pressure FM (is your boss being a prick at work?)
+33:05 carpet people - pink panther DUB (master)
+42:56 Caru - Bizarre Dub
+45:55 Carpet People - Step To It
+48:20 BRG - Machines
+52:05 T!M - BONGO FLIP
+56:05 SMP X CHAMOS - BAND4BAND
+1:02:39 Bringing Me Joy (Extended Mix) - BVNQUET, prettyboyface'''
+        lines, guessed = normalize_tracklist(pasted.splitlines())
+        self.assertEqual(lines, [
+            'Magic Flowers, Beni Hana - Tresor (Extended Mix)',
+            'Lance Savali - Devotion',                       # Lance Savali is an artist elsewhere in the list
+            'J cole - G.O.M.D (NOG REMIX)',
+            'Lance Savali - Chave (Original Mix)',
+            "Kristin Velvet - It's a Game",                  # guessed: majority order
+            '7CDS - Somewhere',                              # guessed: alias-like name
+            'Jack Marlow - Pressure FM (is your boss being a prick at work?)',
+            'carpet people - pink panther DUB (master)',
+            'Caru - Bizarre Dub',
+            'Carpet People - Step To It',                    # carpet people is an artist two lines up
+            'BRG - Machines',                                # guessed: alias-like name
+            'T!M - BONGO FLIP',
+            'SMP X CHAMOS - BAND4BAND',
+            'BVNQUET, prettyboyface - Bringing Me Joy (Extended Mix)'])
+        self.assertEqual(guessed, [5, 6, 11])
+        self.assertEqual(swap_line('Somewhere - 7CDS'), '7CDS - Somewhere')
+        # Text pastes keep "|" and "rn" as typed; only OCR repairs them.
+        self.assertEqual(normalize_tracklist(['Modern Talking - Brother Louie (Rernix)'])[0],
+                         ['Modern Talking - Brother Louie (Rernix)'])
 
     def test_extract_skips_non_audio(self):
         responses = [{'username': 'p', 'hasFreeUploadSlot': True, 'queueLength': 0, 'uploadSpeed': 10,
@@ -241,6 +292,7 @@ class FakeApi:
         self.batches, self.transfers, self.cancellations, self.searches = {}, {}, [], []
         self.search_results, self.deleted, self.queues = {}, [], 0
         self.enqueue_error = None
+        self.stopped, self.partial = [], []
 
     def authenticate(self): return 'test'
     def server(self): return {'isLoggedIn': True}
@@ -249,6 +301,9 @@ class FakeApi:
     def create_search(self, ident, text): self.searches.append((text, ident))
     def search_state(self, ident): return {'isComplete': ident in self.search_results}
     def search_responses(self, ident): return self.search_results.get(ident, [])
+    def stop_search(self, ident):
+        self.stopped.append(ident)
+        self.search_results.setdefault(ident, self.partial)
     def delete_search(self, ident): self.deleted.append(ident)
 
     def enqueue(self, batch_id, peer, filename, size, destination):
@@ -328,6 +383,16 @@ class EngineTests(unittest.TestCase):
         self.engine.fill_slots()
         self.assertEqual(self.api.queues, 1)
 
+    def test_unsearchable_name_does_not_block_other_searches(self):
+        self.source.write_text('A - B\nProspa - Don’t Stop\n', encoding='utf-8')
+        job = self.store.add_job(self.source, 'artist_title')
+        self.store.update('jobs', self.job, status='paused')
+        self.store.update('jobs', job, status='active')
+        self.engine.schedule_search()
+        self.assertEqual([q for q, _ in self.api.searches], ['Prospa Don Stop'])
+        parked = self.store.one("SELECT * FROM tracks WHERE job=? AND artist='A'", (job,))
+        self.assertEqual(parked['status'], 'not_found')
+
     def test_parallel_searches_respect_capacity(self):
         self.source.write_text('\n'.join(f'Artist{i} - Song{i}' for i in range(5)), encoding='utf-8')
         job = self.store.add_job(self.source, 'artist_title')
@@ -347,7 +412,8 @@ class EngineTests(unittest.TestCase):
         self.engine.collect_searches()
         self.assertIsNotNone(self.store.one('SELECT search_id FROM tracks')['search_id'])
         self.store.update('tracks', self.track['id'], search_deadline=0)
-        self.engine.collect_searches()
+        self.engine.collect_searches()              # stops the search …
+        self.engine.collect_searches()              # … and then reads what it found
         row = self.store.one('SELECT * FROM tracks')
         self.assertIsNone(row['search_id'])
         self.assertEqual((row['status'], row['variant']), ('pending', 1))   # next query is next
@@ -359,9 +425,83 @@ class EngineTests(unittest.TestCase):
             self.engine.schedule_search()
             self.store.update('tracks', self.track['id'], search_started=0, search_deadline=0)
             self.engine.collect_searches()
+            self.engine.collect_searches()
         row = self.store.one('SELECT * FROM tracks')
         self.assertEqual((row['status'], row['rounds'], row['variant']), ('not_found', 1, 0))
         self.assertGreater(row['next_search'], time.time() + 1000)
+
+    def overlong_search(self):
+        self.engine.schedule_search()
+        self.store.update('tracks', self.track['id'], search_started=time.time() - 61, search_deadline=1)
+        return self.store.one('SELECT search_id FROM tracks')['search_id']
+
+    def empty_streak(self):
+        from engine import EMPTY_STREAK
+        self.store.update('tracks', self.track['id'], status='not_found', rounds=3, next_search=time.time() + 9999)
+        self.engine.empty_streak = [self.track['id']] * EMPTY_STREAK
+        self.engine.schedule_search()
+        self.assertEqual(self.api.searches[-1][0], 'Daft Punk')
+        self.engine.probe['started'] -= 10
+
+    def test_search_outage_is_not_counted_as_not_found(self):
+        self.empty_streak()
+        self.api.search_state = lambda ident: {'isComplete': True, 'responseCount': 0}
+        self.engine.schedule_search()
+        row = self.store.one('SELECT * FROM tracks')
+        self.assertEqual((row['status'], row['rounds'], self.engine.outage), ('pending', 2, True))
+        self.engine.schedule_search()                   # paused
+        self.assertEqual(len(self.api.searches), 1)
+        self.store.set_setting('next_search', 0)
+        self.engine.schedule_search()                   # checks again before searching tracks
+        self.assertEqual([q for q, _ in self.api.searches], ['Daft Punk'] * 2)
+        self.engine.probe['started'] -= 10
+        self.api.search_state = lambda ident: {'isComplete': False, 'responseCount': 5}
+        self.engine.schedule_search()
+        self.assertFalse(self.engine.outage)
+        self.store.update('tracks', self.track['id'], next_search=0)
+        self.engine.schedule_search()
+        self.assertIn('Prospa', self.api.searches[-1][0])
+
+    def test_empty_streak_with_working_search_keeps_not_found(self):
+        self.empty_streak()
+        self.api.search_state = lambda ident: {'isComplete': False, 'responseCount': 5}
+        self.engine.schedule_search()
+        self.assertEqual((self.status(), self.engine.empty_streak, self.engine.outage), ('not_found', [], False))
+
+    def test_long_waiting_tracks_with_sources_go_first(self):
+        self.source.write_text('New Artist - New Song\n', encoding='utf-8')
+        other = self.store.add_job(self.source, 'artist_title', name='new')
+        self.store.update('jobs', other, status='active')
+        self.store.update('tracks', self.track['id'], status='retry_wait', rounds=30, next_search=time.time() - 7 * 3600)
+        self.engine.config['max_parallel_searches'] = 1
+        self.engine.schedule_search()
+        self.assertIn('Prospa', self.api.searches[0][0])
+
+    def test_overlong_search_keeps_the_responses_it_received(self):
+        ident = self.overlong_search()
+        self.api.partial = responses(r'Prospa\Don’t Stop.flac')
+        self.engine.collect_searches()
+        self.assertEqual((self.api.stopped, self.api.deleted), ([ident], []))
+        self.engine.collect_searches()
+        self.assertEqual(self.api.deleted, [ident])
+        self.assertEqual(self.store.one('SELECT COUNT(*) n FROM candidates')['n'], 1)
+
+    def test_search_waiting_in_slskd_queue_is_not_cut_off(self):
+        self.overlong_search()
+        self.api.search_state = lambda ident: {'isComplete': False, 'state': 'Queued'}
+        self.engine.collect_searches()
+        self.assertEqual((self.api.stopped, self.api.deleted), ([], []))
+        self.assertGreater(self.store.one('SELECT search_deadline d FROM tracks')['d'], time.time())
+
+    def test_completed_search_waits_until_responses_are_stored(self):
+        self.engine.schedule_search()
+        self.store.update('tracks', self.track['id'], search_started=0)
+        self.api.search_state = lambda ident: {'isComplete': True, 'responseCount': 3}
+        self.engine.collect_searches()
+        self.assertEqual(self.api.deleted, [])
+        self.api.search_responses = lambda ident: responses(r'Prospa\Don’t Stop.flac')
+        self.engine.collect_searches()
+        self.assertEqual(len(self.api.deleted), 1)
 
     # -- downloads --------------------------------------------------------------
     def test_peer_ranking_prefers_free_slot_then_quality(self):
@@ -392,6 +532,73 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((attempt['status'], attempt['detail']), ('failed', 'Peer çevrimdışı'))
         self.engine.fill_slots()
         self.assertEqual(self.status(), 'retry_wait')
+
+    def test_unreachable_peer_does_not_use_up_the_limit_and_is_tried_again(self):
+        self.add_candidate(candidate())
+        self.engine.config['peer_attempts_per_day'] = 1
+        self.api.enqueue_error = 500
+        self.engine.fill_slots()
+        attempt = self.store.one('SELECT * FROM attempts')
+        self.assertEqual((attempt['status'], attempt['unreachable']), ('failed', 1))
+        self.engine.connect_pause.clear()
+        self.api.enqueue_error = None
+        self.engine.fill_slots()                    # still pausing
+        self.assertEqual((self.api.queues, self.status()), (1, 'retry_wait'))
+        self.store.execute('UPDATE attempts SET created=created-1900')
+        self.engine.fill_slots()
+        self.assertEqual((self.api.queues, len(self.engine.active())), (2, 1))
+
+    def test_unreachable_peer_is_given_up_after_three_tries(self):
+        self.add_candidate(candidate())
+        self.api.enqueue_error = 500
+        for _ in range(5):
+            self.engine.connect_pause.clear()
+            self.engine.fill_slots()
+            self.store.execute('UPDATE attempts SET created=created-1900')
+        self.assertEqual(self.api.queues, 3)
+
+    def test_refusals_pause_the_peer(self):
+        for reason, days in (('Transfer rejected: Too many files', 0), ('Transfer rejected: Banned (leech)', 29)):
+            self.store.execute('DELETE FROM attempts')
+            self.store.execute('DELETE FROM candidates')
+            self.store.execute('DELETE FROM peer_stats')
+            self.add_candidate(candidate())
+            self.engine.fill_slots()
+            a = self.engine.active()[0]
+            self.api.transfers[a['transfer_id']].update(state='Completed, Rejected', exception=reason)
+            self.engine.poll_transfers()
+            self.assertIn(reason, self.store.one('SELECT detail FROM attempts')['detail'])
+            blocked = self.store.one('SELECT blocked_until b FROM peer_stats')['b']
+            self.assertGreater(blocked, time.time() + days * 86400 + 3600)
+            self.store.execute('DELETE FROM attempts')      # as if another track wanted this peer
+            self.assertEqual(self.engine.untried_peers(self.store.one('SELECT * FROM tracks')), [])
+
+    def test_waiting_click_interrupts_connecting_to_more_peers(self):
+        for peer in ('alpha', 'beta', 'gamma'):
+            self.add_candidate(candidate(peer))
+        self.engine.user_waiting = lambda: self.api.queues >= 1
+        self.engine.fill_slots()
+        self.assertEqual(self.api.queues, 1)
+        self.engine.user_waiting = lambda: False
+        self.engine.fill_slots()
+        self.assertEqual(self.api.queues, 2)
+
+    def test_open_requests_per_peer_are_limited(self):
+        self.engine.config['max_requests_per_peer'] = 1
+        self.add_candidate(candidate())
+        self.store.execute("INSERT INTO attempts(id,track,peer,filename,status,created) VALUES('x',?,'alpha','other','queued',?)",
+                           (self.track['id'], time.time() - 2 * 86400))
+        self.engine.fill_slots()
+        self.assertEqual(self.api.queues, 0)
+
+    def test_old_connection_failures_are_released_once(self):
+        self.store.execute("INSERT INTO attempts(id,track,peer,status,detail,created) VALUES('x',?,'alpha','failed',?,?)",
+                           (self.track['id'], 'slskd rejected the request (HTTP 500)', time.time()))
+        self.store.update('tracks', self.track['id'], status='not_found', next_search=time.time() + 9999)
+        self.store.set_setting('connection_revision', '')
+        self.make_engine()
+        self.assertEqual(self.store.one('SELECT unreachable u FROM attempts')['u'], 1)
+        self.assertEqual(self.status(), 'pending')
 
     def test_busy_slskd_is_retried_with_same_batch(self):
         self.add_candidate(candidate())
@@ -726,6 +933,7 @@ class EngineTests(unittest.TestCase):
             self.store.update('tracks', self.track['id'], next_search=0)
             self.engine.schedule_search()
             self.store.update('tracks', self.track['id'], search_started=0, search_deadline=0)
+            self.engine.collect_searches()
             self.engine.collect_searches()
         row = self.store.one('SELECT * FROM tracks')
         self.assertEqual((row['status'], row['upgrade'], Path(row['path'])), ('done', 0, old))

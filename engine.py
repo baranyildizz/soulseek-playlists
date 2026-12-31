@@ -45,6 +45,7 @@ DEFAULTS = {
     'max_queries': 6,
     'enough_peers': 3,
     'peer_attempts_per_day': 10,
+    'max_requests_per_peer': 5,      # open requests to one user; more gets "Too many files" and bans
     'gui_max_pending_transfers': 64,
     'stall_minutes': 10,
     'queued_patience_minutes': 20,
@@ -60,6 +61,20 @@ SPECTRUM_EXTENSIONS = {'.flac', '.wav', '.aif', '.aiff', '.mp3'}
 LIBRARY_RESCAN = 6 * 3600
 # Searches after a complete round without a usable source: 30 min, 2 h, 6 h, then every 12 h.
 NOT_FOUND_BACKOFF = (1800, 7200, 21600, 43200)
+# slskd only stores responses when a search ends: stop an overlong one, then give it time to store them.
+SEARCH_STOP_GRACE = 30
+SEARCH_QUEUE_LIMIT = 600        # slskd runs two searches at once; waiting in its queue is not searching
+# A peer we could not connect to is asked again later and does not use up the daily limit.
+UNREACHABLE_PAUSE = 1800
+UNREACHABLE_TRIES = 3           # per peer and track
+# Refusals that are about us, not the file: (words in the peer's message, how long to leave the peer alone)
+REFUSALS = (('banned', 30 * 86400), ('too many', 3 * 3600), ('overwhelmed', 3 * 3600))
+FILL_BUDGET = 10                # seconds; connecting blocks the worker, transfers must still be polled
+# This many searches in a row without a single reply: check with a search that always has results.
+EMPTY_STREAK = 8
+OUTAGE_PAUSE = 300
+PROBE_QUERY = 'Daft Punk'
+OVERDUE = 6 * 3600              # tracks with known sources waiting longer than this go first
 SEARCHABLE = ('pending', 'not_found', 'review', 'retry_wait')
 SCORING_REVISION = 'engine-v2'
 DAY = 86400
@@ -83,6 +98,12 @@ class Engine:
         self.next_connect = self.next_poll = self.next_fill = self.next_collect = 0.0
         self.dirty_jobs: set[str] = set()
         self.reuse_failed: set[str] = set()
+        self.stopped_searches: dict[str, float] = {}
+        self.empty_streak: list[str] = []               # tracks of the latest searches without any reply
+        self.probe: dict | None = None                  # the running check search
+        self.outage = False
+        self.user_waiting = lambda: False               # set by the worker: a click waits to be handled
+        self.connect_pause: dict[str, float] = {}      # track → do not try its next peer before this time
         self.ffmpeg = find_ffmpeg(str(self.config.get('ffmpeg_path') or ''))
         self.library_walk = None
         self.library_pass = 0.0
@@ -193,6 +214,8 @@ class Engine:
     # ------------------------------------------------------------------ searching
     def schedule_search(self):
         now = time.time()
+        if self.probe or self.outage or len(self.empty_streak) >= EMPTY_STREAK:
+            return self.check_search_outage(now)
         running = self.s.one('SELECT COUNT(*) n FROM tracks WHERE search_id IS NOT NULL')['n']
         capacity = int(self.config['max_parallel_searches'])
         while running < capacity and now >= float(self.s.setting('next_search')):
@@ -203,13 +226,21 @@ class Engine:
                   AND t.next_search<=? AND t.search_id IS NULL AND (j.mode!='preview' OR t.rounds=0)
                   AND t.id NOT IN (SELECT track FROM approvals)
                   AND t.id NOT IN (SELECT track FROM track_choices)
-                ORDER BY t.rounds, t.next_search, j.created, t.position LIMIT 1""", (*SEARCHABLE, now))
+                ORDER BY (t.next_search<? AND (t.status='retry_wait' OR (t.status='review' AND EXISTS(
+                            SELECT 1 FROM candidates c WHERE c.track=t.id AND c.eligible=1)))) DESC,
+                         t.rounds, t.next_search, j.created, t.position LIMIT 1""", (*SEARCHABLE, now, now - OVERDUE))
             if not row:
                 return
             if self.library_match(row):
                 continue
             track = self.track_of(row)
             plan = queries(track, int(self.config['max_queries']))
+            if not plan:
+                # Nothing searchable in the name: park the track instead of stalling every search.
+                self.set_track(row, status='not_found', next_search=now + NOT_FOUND_BACKOFF[-1],
+                               rounds=row['rounds'] + 1,
+                               detail=tr('Adda aranacak sözcük yok; Adı düzelt ile düzeltin'))
+                continue
             query = plan[row['variant'] % len(plan)]
             ident = str(uuid.uuid4())
             # Persist intent before the network call; a lost reply is recovered by polling.
@@ -230,19 +261,86 @@ class Engine:
                 return
             running += 1
 
+    def check_search_outage(self, now):
+        """Soulseek sometimes returns nothing at all for a while; that is not "not found".
+
+        Runs instead of new searches after a streak of empty ones. If even the check search
+        stays empty, the affected tracks are searched again later and searching pauses.
+        """
+        if self.probe is None:
+            if now < float(self.s.setting('next_search')):
+                return
+            self.probe = {'id': str(uuid.uuid4()), 'started': now}
+            try:
+                self.api.create_search(self.probe['id'], PROBE_QUERY)
+            except ApiError:
+                self.probe = None
+                self.s.set_setting('next_search', now + 60)
+            return
+        ident, age = self.probe['id'], now - self.probe['started']
+        if age < 3 or now < self.probe.get('next', 0):
+            return
+        self.probe['next'] = now + 2
+        try:
+            state = self.api.search_state(ident)
+        except ApiError as error:
+            if error.status != 404:
+                return
+            state = {'isComplete': True}
+        replies = int(get_ci(state, 'responseCount', 0) or 0)
+        if not replies and not get_ci(state, 'isComplete', False) and age < 120:
+            return
+        self.probe = None
+        if replies:
+            try:
+                self.api.stop_search(ident)     # one reply is proof enough; slskd prunes it itself
+            except ApiError:
+                pass
+            if self.outage:
+                self.s.set_setting('connection', tr('slskd · Soulseek bağlı'))
+            self.outage = False
+            self.empty_streak.clear()
+            return
+        self.api.delete_search(ident)
+        self.outage = True
+        for track_id in dict.fromkeys(self.empty_streak):
+            self.s.execute("""UPDATE tracks SET status=CASE WHEN status='not_found' THEN 'pending' ELSE status END,
+                variant=0, rounds=MAX(0, rounds-1), next_search=?, detail=? WHERE id=? AND search_id IS NULL
+                AND status IN ('pending','not_found','review')""",
+                           (now + OUTAGE_PAUSE, tr('Soulseek o sırada hiç sonuç vermedi; yeniden aranacak'), track_id))
+        self.empty_streak.clear()
+        self.s.set_setting('next_search', now + OUTAGE_PAUSE)
+        self.s.set_setting('connection', tr('Soulseek şu an arama sonucu vermiyor · 5 dk sonra yeniden denenecek'))
+
     def collect_searches(self):
         now = time.time()
         for row in self.s.rows('SELECT * FROM tracks WHERE search_id IS NOT NULL'):
             if now - (row['search_started'] or 0) < 3:
                 continue
-            if now < (row['search_deadline'] or 0):
-                try:
-                    state = self.api.search_state(row['search_id'])
-                except ApiError as error:
-                    if error.status != 404:
-                        continue
-                    state = {'isComplete': True}
-                if not get_ci(state, 'isComplete', False):
+            ident, deadline = row['search_id'], row['search_deadline'] or 0
+            try:
+                state = self.api.search_state(ident)
+            except ApiError as error:
+                if error.status != 404 and now < deadline + SEARCH_STOP_GRACE:
+                    continue
+                state = {'isComplete': True}
+            stopped = self.stopped_searches.get(ident)
+            if not get_ci(state, 'isComplete', False):
+                if now < deadline:
+                    continue
+                if ('queued' in str(get_ci(state, 'state', '')).casefold()
+                        and now - (row['search_started'] or 0) < SEARCH_QUEUE_LIMIT):
+                    self.s.update('tracks', row['id'],
+                                  search_deadline=now + float(self.config['search_max_wait_seconds']))
+                    continue
+                if stopped is None:
+                    self.stopped_searches[ident] = now
+                    try:
+                        self.api.stop_search(ident)
+                    except ApiError:
+                        pass
+                    continue
+                if now - stopped < SEARCH_STOP_GRACE:
                     continue
             try:
                 responses = self.api.search_responses(row['search_id'])
@@ -250,7 +348,15 @@ class Engine:
                 if error.status != 404:
                     continue
                 responses = []
-            self.api.delete_search(row['search_id'])
+            if (not responses and int(get_ci(state, 'responseCount', 0) or 0) > 0
+                    and now < max(deadline, stopped or 0) + SEARCH_STOP_GRACE):
+                continue        # marked complete a moment before its responses are stored
+            self.stopped_searches.pop(ident, None)
+            self.api.delete_search(ident)
+            if responses:
+                self.empty_streak.clear()
+            elif row.get('search_kind') != 'manual':
+                self.empty_streak.append(row['id'])
             self.record_results(row, responses)
 
     def record_results(self, row, responses):
@@ -343,7 +449,14 @@ class Engine:
             rows = self.s.rows('SELECT * FROM candidates WHERE track=? AND eligible=1 AND score>=? AND created>?',
                                (track_row['id'], self.threshold(), time.time() - DAY))
         tried = {r['peer'].casefold() for r in self.s.rows(
-            'SELECT peer FROM attempts WHERE track=? AND created>?', (track_row['id'], since))}
+            '''SELECT peer FROM attempts WHERE track=? AND created>? GROUP BY lower(peer)
+               HAVING MIN(unreachable)=0 OR COUNT(*)>=?''', (track_row['id'], since, UNREACHABLE_TRIES))}
+        # Not reachable a moment ago, for whichever track: leave the peer alone for a while.
+        tried |= {r['peer'].casefold() for r in self.s.rows(
+            'SELECT DISTINCT peer FROM attempts WHERE unreachable=1 AND created>?',
+            (max(since, time.time() - UNREACHABLE_PAUSE),))}
+        if not approval:
+            tried |= {r['peer'] for r in self.s.rows('SELECT peer FROM peer_stats WHERE blocked_until>?', (time.time(),))}
         candidates = [Candidate.from_dict(json.loads(r['data'])) for r in rows]
         if track_row.get('upgrade'):
             used = {(r['peer'].casefold(), r['filename']) for r in self.s.rows(
@@ -361,6 +474,10 @@ class Engine:
                 ORDER BY j.created, t.position"""):
             if self.reuse_finished_copy(t):
                 continue
+            if time.time() - now > FILL_BUDGET or self.user_waiting():
+                break
+            if self.connect_pause.get(t['id'], 0) > now:
+                continue
             # The same song in another playlist is already downloading: wait and copy it.
             if self.s.one(f"""SELECT a.id FROM attempts a JOIN tracks x ON x.id=a.track
                     WHERE x.key=? AND x.id!=? AND a.status IN ({','.join('?' * len(ACTIVE))})""",
@@ -375,13 +492,19 @@ class Engine:
             if len(active) >= cap or active_total >= global_cap:
                 continue
             approval = self.approved(t['id'])
-            tried = self.s.one('SELECT COUNT(DISTINCT lower(peer)) n FROM attempts WHERE track=? AND created>?',
-                               (t['id'], self.attempt_window_start(t['job'])))['n']
+            window = (t['id'], self.attempt_window_start(t['job']))
+            tried = self.s.one('SELECT COUNT(DISTINCT lower(peer)) n FROM attempts WHERE track=? AND created>? '
+                               'AND unreachable=0', window)['n']
+            unreachable = self.s.one('SELECT COUNT(DISTINCT lower(peer)) n FROM attempts WHERE track=? AND created>? '
+                                     'AND unreachable=1', window)['n']
             available = self.untried_peers(t)
             if not available or (tried >= per_day and not approval):
-                if not active and tried and t['status'] != 'retry_wait' and not t['search_id']:
+                if (not active and (tried or unreachable or t['status'] == 'ready') and t['status'] != 'retry_wait' and not t['search_id']):
+                    detail = (tr('{tried} kaynak denendi; yeni kaynaklar için yeniden aranacak').format(tried=tried) if tried
+                              else tr('{n} kaynağa bağlanılamadı; yarım saat sonra yeniden denenecek').format(n=unreachable)
+                              if unreachable else tr('Kaynaklar şu an istek kabul etmiyor; daha sonra yeniden denenecek'))
                     self.set_track(t, status='retry_wait', next_search=min(t['next_search'] or now, now + 1800),
-                                   detail=tr('{tried} kaynak denendi; yeni kaynaklar için yeniden aranacak').format(tried=tried))
+                                   detail=detail)
                 continue
             failures = {r['peer'].casefold(): r['n'] for r in self.s.rows(
                 "SELECT peer, COUNT(*) n FROM attempts WHERE track=? AND status='failed' GROUP BY peer", (t['id'],))}
@@ -391,14 +514,22 @@ class Engine:
                                                   (c.peer, c.filename) in outliers,
                                                   reputation.get(c.peer.casefold(), 0)), reverse=True)
             for c in available:
-                if len(active) >= cap or active_total >= global_cap or (tried >= per_day and not approval):
+                if (len(active) >= cap or active_total >= global_cap or (tried >= per_day and not approval)
+                        or self.user_waiting()):
                     break
                 if self.s.one(f"SELECT id FROM attempts WHERE peer=? AND filename=? AND status IN "
                               f"({','.join('?' * len(ACTIVE))})", (c.peer, c.filename, *ACTIVE)):
                     continue
-                self.start_attempt(t, c, manual=bool(approval))
+                if self.s.one(f"SELECT COUNT(*) n FROM attempts WHERE peer=? AND status IN "
+                              f"({','.join('?' * len(ACTIVE))})",
+                              (c.peer, *ACTIVE))['n'] >= int(self.config['max_requests_per_peer']):
+                    continue
+                reached = self.start_attempt(t, c, manual=bool(approval))
                 active = self.active(t['id'])
                 active_total = len(self.active())
+                if not reached:         # let other tracks have their turn before this one's next peer
+                    self.connect_pause[t['id']] = time.time() + 30
+                    break
                 tried += 1
 
     def start_attempt(self, t, c: Candidate, manual=False):
@@ -413,6 +544,7 @@ class Engine:
         active = self.active(t['id'])
         self.set_track(t, status='waiting' if active else t['status'],
                        detail=tr('Peer yanıtı / indirme bekleniyor') if active else t['detail'])
+        return not self.s.one('SELECT unreachable FROM attempts WHERE id=?', (ident,))['unreachable']
 
     def submit(self, a):
         """Send (or re-send with the same batch id) a download request; outcomes are recorded on the attempt."""
@@ -422,6 +554,10 @@ class Engine:
             if error.status == 409:          # already created by an earlier, unanswered request
                 return self.recover_submission(a)
             if error.status == 429:          # slskd handles one enqueue at a time; try again on next poll
+                return
+            if error.status >= 500:          # slskd could not connect to the peer (usually a timeout)
+                self.s.update('attempts', a['id'], status='failed', unreachable=1,
+                              detail=tr('Kaynağa bağlanılamadı; daha sonra yeniden denenecek'))
                 return
             reason = (tr('Peer çevrimdışı') if error.status == 404
                       else tr('slskd isteği reddetti (HTTP {status})').format(status=error.status))
@@ -499,9 +635,15 @@ class Engine:
                 if 'Succeeded' in state:
                     self.finalize(a, t, job)
                 else:
-                    self.s.update('attempts', a['id'], status='cancelled' if a['cancel_requested'] else 'failed')
+                    reason = ' '.join(str(get_ci(transfer, 'exception', '') or '').split())[:120]
+                    if 'Rejected' in state and reason:
+                        state += ' · ' + reason
+                    self.s.update('attempts', a['id'], status='cancelled' if a['cancel_requested'] else 'failed',
+                                  detail=state)
                     if not a['cancel_requested']:
                         self.peer_result(a['peer'], ok=False)
+                        if 'Rejected' in state:
+                            self.respect_refusal(a['peer'], reason)
                     self.forget_transfer(a)
                     if t['status'] != 'done':
                         self.set_track(t, status='waiting' if self.active(t['id']) else 'ready',
@@ -621,6 +763,13 @@ class Engine:
         self.s.execute(f'''INSERT INTO peer_stats(peer, {column}, updated) VALUES(?, 1, ?)
             ON CONFLICT(peer) DO UPDATE SET {column}={column}+1, updated=excluded.updated''',
                        (peer.casefold(), time.time()))
+
+    def respect_refusal(self, peer, reason):
+        """Stop asking a peer who banned us or has too many of our requests."""
+        for words, pause in REFUSALS:
+            if words in reason.casefold():
+                self.s.execute('UPDATE peer_stats SET blocked_until=? WHERE peer=?', (time.time() + pause, peer.casefold()))
+                return
 
     def peer_reputation(self) -> dict:
         return {r['peer']: r['succeeded'] - r['failed'] for r in self.s.rows('SELECT * FROM peer_stats')}
@@ -903,10 +1052,7 @@ class Engine:
         if not job:
             return
         if action in ('start', 'pause', 'cancel'):
-            self.s.update('jobs', payload, status={'start': 'active', 'pause': 'paused', 'cancel': 'cancelled'}[action])
-            self.s.event(payload, {'start': tr('İş sürdürülüyor.'),
-                                   'pause': tr('Yeni aramalar duraklatıldı. Mevcut transferler izleniyor.'),
-                                   'cancel': tr('İş iptal edildi; aktif istekler iptal edilecek. Dosyalar korunur.')}[action])
+            self.s.set_job_state(payload, action)
         elif action == 'retry':
             # Search again now with every query and allow previously tried peers again.
             self.s.set_setting('retry:' + payload, time.time())
@@ -1054,6 +1200,13 @@ class Engine:
 
     # ------------------------------------------------------------------ upgrades of existing data
     def migrate(self):
+        if self.s.setting('connection_revision') != 'unreachable-1':
+            # Connection failures used to count as refusals, and searches cut off at the time
+            # limit as "nothing found": release those peers and search the missing tracks again.
+            self.s.execute("UPDATE attempts SET unreachable=1 WHERE status='failed' AND detail LIKE '%(HTTP 5__)%'")
+            self.s.execute("UPDATE tracks SET status='pending', rounds=0, variant=0, next_search=0 "
+                           "WHERE status='not_found' AND search_id IS NULL")
+            self.s.set_setting('connection_revision', 'unreachable-1')
         if self.s.setting('spectrum_revision') != 'cliff-1':
             # The first spectrum measure flagged naturally dark masters; measure everything again.
             self.s.execute("UPDATE tracks SET quality_note='' WHERE status='done'")

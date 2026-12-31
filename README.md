@@ -27,6 +27,8 @@ This beta is not code-signed, so Windows may show a security warning. Try it fir
 - **Length check from CSV.** With the track lengths in a Spotify/Exportify CSV, previews, cut files and radio edits are not downloaded automatically.
 - **Builds a DJ folder.** Each playlist gets its own folder with the audio files, an `.m3u8`, `rapor.csv` and a **rekordbox XML**. The list order is written to the `tracknumber` tag. Optionally FLAC/WAV are converted to **AIFF** and files are named “Artist - Title”.
 - **Uses your library.** Tracks already on your computer are copied instead of downloaded.
+- **Handles an unreliable network.** Overlong searches keep the results they received, unreachable peers are retried later without using up attempts, at most five requests are open per user, and refusals ("too many files", bans) are respected. If Soulseek returns nothing at all for a while, tracks are searched again instead of being marked as not found.
+- **Responds at once.** Clicks show ⏳ until they are carried out; select several playlists with Shift/Ctrl to pause or start them together.
 - **Clean interface.** Filter buttons, a details panel (candidates with differing versions highlighted, manual search, name fixing), tray mode, notifications, dark theme.
 
 ## Running from source
@@ -67,5 +69,7 @@ This repository contains no personal settings, account data, music, playlists or
 - Ekran görüntüsünden liste (Ctrl+V), CSV ile süre doğrulaması.
 - Her playlist için klasör, `.m3u8`, `rapor.csv`, rekordbox XML; isteğe bağlı AIFF dönüşümü ve “Sanatçı - Şarkı” dosya adı.
 - Bilgisayarınızda olan şarkılar indirilmez, kopyalanır.
+- Kopyalanmış listeler satır satır düzeltilir; bağlantı hataları ve boş aramalar otomatik yeniden denenir.
+- Shift/Ctrl ile birden fazla playlist seçip birlikte duraklatma ve başlatma.
 
 **Kaynaktan çalıştırma:** Python 3.10+ ile `pip install -r requirements-gui.txt`, ardından `python playlist_app.py`. Spektrum kontrolü ve AIFF için ffmpeg önerilir. Testler ve paketleme yukarıdaki İngilizce bölümde.

@@ -153,6 +153,10 @@ class SlskdApi:
         data = self._json('GET', f'/searches/{quote(ident, safe="")}/responses', timeout=(4, 30))
         return data if isinstance(data, list) else []
 
+    def stop_search(self, ident: str) -> None:
+        """End a running search; slskd then stores the responses received so far."""
+        self._request('PUT', f'/searches/{quote(ident, safe="")}')
+
     def delete_search(self, ident: str) -> None:
         try:
             self._request('DELETE', f'/searches/{quote(ident, safe="")}')

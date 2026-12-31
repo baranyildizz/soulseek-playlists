@@ -13,6 +13,11 @@ dosyasını değiştirmez, parolaları hiçbir yere yazmaz.
 - **CSV** (ör. Spotify için Exportify çıktısı): şarkı, sanatçı, albüm ve **süre** sütunları
   başlıktan bulunur. Süre bilinince önizleme, kesik dosya ve radio edit gibi kısa
   sürümler otomatik indirilmez; daha uzun (extended) sürümler kabul edilir.
+- **Kopyalanmış liste:** YouTube açıklaması gibi bir yerden kopyaladığınız listeyi pencerede **Ctrl+V** ile
+  yapıştırın veya **+ Ekle › Liste yapıştır veya yaz…** seçin. Zaman damgaları, numaralar ve görünmez
+  karakterler temizlenir; “Şarkı - Sanatçı” ve “Sanatçı - Şarkı” karışık olsa da her satır ayrı ayrı
+  “Sanatçı - Şarkı” biçimine getirilir. Sırası tahmin edilen satırlar sarıdır; yanlışsa satıra tıklayıp
+  **⇄ Sanatçı / Şarkı** ile çevirin. Pencereye sonradan yapıştırdığınız metin için **Düzenle**'ye basın.
 - **Ekran görüntüsü:** tracklist ekran görüntüsünü pencerede **Ctrl+V** ile yapıştırın veya resim
   dosyasını bırakın. Windows’un yerleşik metin tanıması satırları okur; zaman damgaları atılır,
   “Şarkı by Sanatçı” biçimi çevrilir. Açılan pencerede listeyi düzeltip playlisti oluşturun —
@@ -135,3 +140,16 @@ Pencereyi kapatmak tepsiye küçültür; tamamen çıkmak için tepsi menüsünd
 `python -m unittest -v test_playlist` motoru sahte API ile test eder.
 `python gui_smoke.py` arayüzü geçici verilerle çizer.
 `python live_search_check.py "Sanatçı - Şarkı" ...` çalışan slskd'de indirmesiz arama yapar.
+
+## Çoklu seçim, durumlar ve bağlantı
+
+- **Birden fazla playlist:** soldaki menüde Shift veya Ctrl ile seçip sağ tıklayın; seçilenleri birlikte
+  duraklatabilir veya başlatabilirsiniz. Bitmiş ve iptal edilmiş listelere dokunulmaz.
+- **⏳ işareti**, tıkladığınız işlemin alındığını ve sırada olduğunu gösterir. Yeni playlist ekleme, Başlat ve
+  Duraklat hiç beklemez.
+- **Bağlanılamayan kaynak** günlük denemeden düşmez, yarım saat arayla en çok 3 kez denenir. Aynı kullanıcıya en
+  fazla 5 istek açılır; "çok fazla dosya" diyene 3 saat ara verilir, engelleyen 30 gün denenmez.
+- **Soulseek hiç sonuç vermiyorsa** uygulama bunu "bulunamadı" saymaz, ara verip yeniden arar.
+- Beklenmedik hatalar veri klasöründeki `logs/app-error.log` dosyasına yazılır; arka plan kendini yeniden başlatır.
+- Çok sayıda bağlantı hatası varsa slskd'nin giriş portunu modemde yönlendirin. Modemin WAN IP'si 100.64–100.127
+  ile başlıyorsa (CGNAT) yönlendirme çalışmaz; internet sağlayıcınızdan genel IP isteyin.

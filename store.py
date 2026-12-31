@@ -46,6 +46,8 @@ ADDED_COLUMNS = [
     ('tracks', 'album', "TEXT DEFAULT ''"),
     ('tracks', 'search_kind', "TEXT DEFAULT ''"),
     ('tracks', 'quality_note', "TEXT DEFAULT ''"),
+    ('attempts', 'unreachable', 'INTEGER DEFAULT 0'),   # 1: no connection to the peer, so nothing was refused
+    ('peer_stats', 'blocked_until', 'REAL DEFAULT 0'),  # the peer asked us to stop, or banned us
     ('tracks', 'upgrade', 'INTEGER DEFAULT 0'),   # 1: finished file kept while a better source is sought
 ]
 INDEXES = '''
@@ -74,6 +76,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / 'playlists.sqlite3', timeout=10)
         self.db.row_factory = sqlite3.Row
+        self.quality_labels: dict[str, str] = {}
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.executescript(SCHEMA)
@@ -140,6 +143,13 @@ class Store:
             count=len(tracks), label=label))
         return ident
 
+    def set_job_state(self, job_id, action):
+        """start / pause / cancel; the engine acts on the stored state in its next step."""
+        self.update('jobs', job_id, status={'start': 'active', 'pause': 'paused', 'cancel': 'cancelled'}[action])
+        self.event(job_id, {'start': tr('İş sürdürülüyor.'),
+                            'pause': tr('Yeni aramalar duraklatıldı. Mevcut transferler izleniyor.'),
+                            'cancel': tr('İş iptal edildi; aktif istekler iptal edilecek. Dosyalar korunur.')}[action])
+
     def stored_layout(self, job) -> str:
         """Which layout produced the stored rows (older jobs did not record it)."""
         if job.get('layout'):
@@ -188,14 +198,19 @@ class Store:
 
     # -- UI ---------------------------------------------------------------------
     def snapshot(self):
+        taken = time.time()
         attempts = self.rows('SELECT id,track,peer,filename,size,transfer_id,status,bytes,speed,stage,created,detail,'
-                             'cancel_requested,data FROM attempts ORDER BY created')
+                             'cancel_requested FROM attempts ORDER BY created')
         for a in attempts:
-            try:
-                a['quality'] = quality_label(json.loads(a.pop('data') or '{}'))
-            except ValueError:
-                a['quality'] = '—'
-        return {'jobs': self.rows('SELECT * FROM jobs ORDER BY created'),
+            if a['id'] not in self.quality_labels:      # an attempt's file data never changes
+                row = self.one('SELECT data FROM attempts WHERE id=?', (a['id'],))
+                try:
+                    self.quality_labels[a['id']] = quality_label(json.loads((row or {}).get('data') or '{}'))
+                except ValueError:
+                    self.quality_labels[a['id']] = '—'
+            a['quality'] = self.quality_labels[a['id']]
+        return {'taken': taken,
+                'jobs': self.rows('SELECT * FROM jobs ORDER BY created'),
                 'tracks': self.rows('SELECT * FROM tracks ORDER BY position'),
                 'attempts': attempts,
                 'approvals': self.rows('SELECT track,candidate FROM approvals'),
