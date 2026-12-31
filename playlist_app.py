@@ -31,6 +31,7 @@ from engine import Engine
 from matching import (Candidate, Track, clock, detect_layout, mismatch_html, normalize_tracklist, parse_tracks,
                       quality_allowed, quality_label, queries, read_list_text, swap_line)
 from ocr import OcrError, recognize_image
+from guide import GuideDialog, Tour
 from updater import VERSION, UpdateCheck, UpdateInstall, kind as install_kind
 from store import Store
 from app_setup import data_root, load_settings, SetupDialog
@@ -104,6 +105,15 @@ QPushButton#windowControl { padding:0; min-width:34px; max-width:34px; min-heigh
 QPushButton#windowControl:hover { background:#e6eef4; }
 QPushButton#closeControl { padding:0; min-width:34px; max-width:34px; min-height:30px; max-height:30px; border:0; border-radius:5px; background:transparent; }
 QPushButton#closeControl:hover { background:#c74343; }
+QTreeWidget, QTextBrowser { background:white; border:1px solid #dfe5ec; border-radius:6px; outline:0; }
+QTreeWidget { selection-background-color:transparent; show-decoration-selected:0; padding:4px; }
+QTreeWidget::item { padding:7px 4px; border-radius:5px; }
+QTreeWidget::item:hover { background:#edf1f6; }
+QTreeWidget::item:selected { background:#e0f0ec; color:#134a45; }
+QTreeWidget::branch, QTreeWidget::branch:selected, QTreeWidget::branch:hover { background:transparent; border-image:none; image:none; }
+QFrame#tourCard { background:white; border:1px solid #dfe5ec; border-radius:10px; }
+QFrame#tourCard QLabel { background:transparent; }
+QTextBrowser#guideText { font-size:14px; }
 QListWidget, QTableWidget, QPlainTextEdit { background:white; border:1px solid #dfe5ec; border-radius:6px; }
 QListWidget::item { padding:10px 8px; margin:3px; border-radius:5px; }
 QListWidget::item:hover { background:#edf1f6; }
@@ -993,6 +1003,7 @@ class Window(QMainWindow):
         self.job_tracks = {}
         self.track_attempts = {}
         self.local_write = 0.0
+        self.guide = self.tour = None
         self.update_ready = None        # a newer release the user has not been asked about yet
         self.update_check = self.update_install = None
         self.finish_update = None       # command main() starts after everything is closed
@@ -1021,6 +1032,12 @@ class Window(QMainWindow):
         settings_button = QPushButton(tr('Ayarlar'))
         settings_button.clicked.connect(self.open_settings)
         head.addWidget(settings_button)
+        self.guide_button = QPushButton('?')
+        self.guide_button.setObjectName('themeToggle')
+        self.guide_button.setToolTip(tr('Rehber (F1)'))
+        self.guide_button.clicked.connect(lambda: self.open_guide())
+        head.addWidget(self.guide_button)
+        QShortcut(QKeySequence(Qt.Key.Key_F1), self, activated=self.open_guide)
         self.theme_button = QPushButton()
         self.theme_button.setObjectName('themeToggle')
         self.theme_button.clicked.connect(self.toggle_theme)
@@ -1061,7 +1078,7 @@ class Window(QMainWindow):
         left_head = QHBoxLayout()
         left_head.addWidget(QLabel(tr('PLAYLISTLER')))
         left_head.addStretch()
-        add = QPushButton(tr('+ Ekle'))
+        add = self.add_button = QPushButton(tr('+ Ekle'))
         add.setToolTip(tr('TXT, CSV veya ekran görüntüsü ekleyin, pencereye sürükleyin ya da Ctrl+V ile yapıştırın'))
         add.setObjectName('primary')
         add_menu = QMenu(add)
@@ -1364,6 +1381,47 @@ class Window(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             QMessageBox.information(self, tr('Ayarlar kaydedildi'), tr('Ayarlar bir sonraki açılışta uygulanacak.\n'
                                     'Tepsi menüsünden Tamamen çık seçip uygulamayı yeniden açın.'))
+
+    def open_guide(self, ident=None):
+        if self.guide is not None:
+            self.guide.close()
+        self.guide = GuideDialog(self, self.dark)       # built anew: the theme may have changed
+        self.guide.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.guide.tour_requested.connect(self.start_tour)
+        self.guide.destroyed.connect(lambda: setattr(self, 'guide', None))
+        if ident:
+            self.guide.open_guide(ident)
+        self.guide.show()
+        self.guide.query.setFocus()
+
+    def start_tour(self):
+        """Shown by itself on a new installation, later from the guide."""
+        if self.guide is not None:
+            self.guide.close()
+        if self.tour is not None:
+            return
+        self.preferences.setValue('tour_seen', True)
+        self.tour = Tour(self, [
+            (None, tr('Soulseek Playlists’e hoş geldin'),
+             tr('Şarkı listeni verirsin, uygulama her parçayı Soulseek’te arar, doğru sürümü seçip indirir. '
+                'Bir dakikada nerede ne var, bakalım.')),
+            (self.add_button, tr('1. Listeni ekle'),
+             tr('Bir metin dosyasını pencereye sürükle ya da listeyi kopyalayıp Ctrl+V yap. Her satır: Sanatçı - Şarkı. '
+                'Ekran görüntüsü ve Spotify CSV’si de olur.')),
+            (self.jobs, tr('2. Listelerin burada'),
+             tr('Yeni liste en alta eklenir ve seçilir. Shift ile birkaçını seçip sağ tıklayarak birlikte durdurabilir '
+                'veya başlatabilirsin.')),
+            (self.toggle_button, tr('3. Başlat’a bas'),
+             tr('Yeni liste sen başlatana kadar bekler. İlk denemede 1–3 parçalık kısa bir liste kullan.')),
+            (self.table, tr('4. Parçaları izle'),
+             tr('Her parçanın durumu burada yazar. “Seçim bekliyor” olanlarda karar senin: parçaya tıkla, sağdan uygun '
+                'dosyayı seçip Bunu indir’e bas.')),
+            (self.connection, tr('Bağlantı durumu'),
+             tr('“Soulseek bağlı” yazıyorsa hazırsın. Pencereyi kapatınca uygulama saatin yanında çalışmaya devam eder.')),
+            (self.guide_button, tr('Takılırsan buraya bak'),
+             tr('Rehber her zaman burada. Ne yapmak istediğini yazıp arayabilirsin. Bu tanıtımı da oradan yeniden açabilirsin.')),
+        ])
+        self.tour.finished.connect(lambda: setattr(self, 'tour', None))
 
     def choose(self):
         paths, _ = QFileDialog.getOpenFileNames(self, tr('Playlist seç'), str(self.root),
@@ -1838,6 +1896,10 @@ class Window(QMainWindow):
         release, self.update_ready = self.update_ready, None
         if not release or self.quitting:
             return
+        if self.tour is not None:           # one thing at a time
+            self.update_ready = release
+            self.tour.finished.connect(lambda: QTimer.singleShot(300, self.offer_update))
+            return
         automatic = install_kind() == 'git' or (install_kind() == 'package' and release['url'])
         box = QMessageBox(self)
         box.setWindowTitle(tr('Yeni sürüm var'))
@@ -1982,6 +2044,9 @@ def main():
     if '--minimized' not in sys.argv:
         window.show()
         QTimer.singleShot(0, window.reveal)
+    if ('--minimized' not in sys.argv and '--lifecycle-check' not in sys.argv
+            and not window.preferences.value('tour_seen', False, type=bool) and not window.reader().one('SELECT 1 FROM jobs')):
+        QTimer.singleShot(1200, window.start_tour)      # a new installation
     if config.get('check_updates', True) and '--lifecycle-check' not in sys.argv:
         QTimer.singleShot(4000, window.check_updates)
     result = app.exec()

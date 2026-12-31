@@ -10,7 +10,7 @@ from i18n import EN, note_text, set_language, tr
 
 ROOT = Path(__file__).resolve().parent
 MODULES = ['playlist_app.py', 'app_setup.py', 'engine.py', 'matching.py', 'store.py', 'ocr.py', 'audio.py',
-           'slskd_runtime.py', 'slskd_api.py']
+           'slskd_runtime.py', 'slskd_api.py', 'updater.py', 'guide.py']
 TURKISH = re.compile(r'[çğıöşüÇĞİÖŞÜ]')
 # Turkish text that is data, not interface: matching aliases, internal markers, Windows OCR fixes.
 INTERNAL = {'ı', 'parça', 'şarkı', 'sanatçı', 'süre', 'albüm', 'sarki', 'sanatci', 'sure', 'şüpheli', ' · şüpheli',

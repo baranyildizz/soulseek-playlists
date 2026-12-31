@@ -250,6 +250,41 @@ with tempfile.TemporaryDirectory() as folder:
     window.update_ready = None
     Window.offer_update = offer
 
+    # The guide: search, links and both themes
+    window.guide_button.click()
+    assert window.guide.isVisible() and 'İlk listeni indir' in window.guide.text.toPlainText()
+    app.processEvents()
+    window.guide.grab().save(str(HERE / 'guide-preview.png'))
+    window.guide.query.setText('modem')
+    assert 'WAN IP' in window.guide.text.toPlainText()
+    window.guide.query.setText('zzzz')
+    assert 'rehber yok' in window.guide.text.toPlainText()
+    window.guide.follow(QUrl('guide:secim'))
+    assert window.guide.query.text() == '' and 'Bunu indir' in window.guide.text.toPlainText()
+    # The tour starts from the guide, lights the real parts and leaves the window usable
+    window.guide.tour_requested.emit()
+    assert window.tour is not None and window.tour.title.text().startswith('Soulseek Playlists') and not window.tour.light().isValid()
+    for step in range(1, len(window.tour.steps)):
+        window.tour.next.click()
+        app.processEvents()
+        assert window.tour.light().isValid(), window.tour.title.text()
+        assert window.tour.rect().contains(window.tour.card.geometry()), window.tour.title.text()
+        if step == 4:
+            window.grab().save(str(HERE / 'tour-preview.png'))
+    window.tour.next.click()
+    app.processEvents()
+    assert window.tour is None and window.preferences.value('tour_seen', False, type=bool)
+    window.start_tour()
+    window.tour.skip.click()
+    assert window.tour is None
+    window.toggle_theme()
+    window.open_guide('durum')
+    app.processEvents()
+    window.guide.grab().save(str(HERE / 'guide-dark-preview.png'))
+    window.guide.close()
+    window.toggle_theme()
+    app.processEvents()
+
     # Filter chip → only the track that needs a decision
     window.set_filter('attention')
     assert window.table.rowCount() == 1

@@ -19,7 +19,7 @@ from PySide6.QtCore import QThread, Signal
 
 from i18n import tr
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 REPOSITORY = 'baranyildizz/soulseek-playlists'
 PACKAGE = 'Soulseek-Playlists-Windows.zip'
 FOLDER = 'Soulseek Playlists'               # folder inside the package
