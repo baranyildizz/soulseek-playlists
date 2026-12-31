@@ -235,6 +235,21 @@ with tempfile.TemporaryDirectory() as folder:
     window.detail.show_track(None)
     window.table.clearSelection()
 
+    # A newer release is offered; hidden windows ask when they are opened, skipped versions stay quiet
+    offers = []
+    offer = Window.offer_update
+    Window.offer_update = lambda self: offers.append(self.update_ready)
+    newer = {'version': '99.0.0', 'url': 'x', 'sha256': '', 'size': 1, 'page': ''}
+    window.update_found(newer, False)
+    window.preferences.setValue('skipped_update', '99.0.0')
+    window.update_found(newer, False)
+    assert offers == [newer]
+    window.update_found(newer, True)
+    assert len(offers) == 2
+    window.preferences.remove('skipped_update')
+    window.update_ready = None
+    Window.offer_update = offer
+
     # Filter chip → only the track that needs a decision
     window.set_filter('attention')
     assert window.table.rowCount() == 1

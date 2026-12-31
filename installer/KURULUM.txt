@@ -1,0 +1,38 @@
+﻿SOULSEEK PLAYLISTS - KURULUM (Windows 11, 64 bit)
+
+1. Bu klasörün tamamını bilgisayara kopyalayın (örneğin Masaüstüne).
+2. KUR dosyasına çift tıklayın.
+   Windows "bilgisayarınızı korudu" derse: Ek bilgi > Yine de çalıştır.
+   (Program imzalı olmadığı için sorar.)
+3. Açılan pencerede:
+   - Kendinize yeni bir kullanıcı adı ve şifre yazın. Ayrıca kayıt gerekmez.
+     Başka yerde kullandığınız bir şifreyi yazmayın.
+   - Playlistlerin kaydedileceği klasörü seçin.
+   - Bu klasörün Soulseek'te paylaşılıp paylaşılmayacağını seçin.
+     "Evet" derseniz oradaki her dosyayı bütün Soulseek kullanıcıları görebilir.
+4. "Kur" düğmesine basın. Güvenlik duvarı sorarsa "İzin ver" deyin.
+5. Program kendiliğinden açılır. Sonra masaüstündeki "Soulseek Playlists"
+   simgesinden açabilirsiniz.
+
+İLK DENEME
+Bir .txt dosyasına 1-3 satır "Sanatçı - Şarkı" yazıp pencereye sürükleyin,
+"Playlist oluştur"a, sonra "Başlat"a basın.
+
+GÜNCELLEME
+Yeni sürüm çıkınca program açılışta sorar; "Güncelle" demeniz yeterlidir.
+
+AD KABUL EDİLMEZSE
+Ad başkasına ait olabilir. KUR'u yeniden açıp farklı bir ad yazın.
+Listeleriniz ve inen dosyalarınız silinmez.
+
+KALDIRMA
+Tepsi simgesinden "Tamamen çık" deyin, Görev Yöneticisi'nden slskd'yi kapatın.
+Sonra %LOCALAPPDATA%\Programs içindeki SoulseekPlaylists ve slskd klasörlerini
+ve masaüstü simgesini silin. Ayarlar %LOCALAPPDATA%\SoulseekPlaylists ve
+%LOCALAPPDATA%\slskd klasörlerindedir.
+
+Yalnızca indirme ve paylaşma hakkınız olan içerikleri kullanın.
+
+slskd ayrı bir açık kaynak programdır (AGPL-3.0), değiştirilmeden eklenmiştir:
+https://github.com/slskd/slskd
+Soulseek Playlists: https://github.com/baranyildizz/soulseek-playlists

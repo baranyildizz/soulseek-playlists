@@ -19,3 +19,17 @@ playlists/
 logs/
 _internal/
 *-preview.png
+ui.ini
+Quarantine/
+backups/
+imports/
+updates/
+Paylasim/
+legacy/
+*.lock
+*.signal
+*.lnk
+*.vbs
+*.txt
+!requirements*.txt
+!installer/KURULUM.txt

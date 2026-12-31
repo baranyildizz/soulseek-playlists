@@ -20,7 +20,7 @@ from PySide6.QtGui import (QAction, QColor, QDesktopServices, QIcon, QPainter, Q
                            QKeySequence, QShortcut, QTextDocument, QAbstractTextDocumentLayout, QImage,
                            QTextCursor, QTextFormat)
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget,
+    QProgressDialog, QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget,
     QListWidgetItem, QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QFileDialog, QDialog, QComboBox,
     QDialogButtonBox, QPlainTextEdit, QMessageBox, QProgressBar, QSystemTrayIcon, QMenu, QAbstractItemView,
     QFrame, QLineEdit, QSizePolicy, QSizeGrip, QToolButton, QButtonGroup, QCheckBox, QInputDialog,
@@ -31,6 +31,7 @@ from engine import Engine
 from matching import (Candidate, Track, clock, detect_layout, mismatch_html, normalize_tracklist, parse_tracks,
                       quality_allowed, quality_label, queries, read_list_text, swap_line)
 from ocr import OcrError, recognize_image
+from updater import VERSION, UpdateCheck, UpdateInstall, kind as install_kind
 from store import Store
 from app_setup import data_root, load_settings, SetupDialog
 
@@ -992,6 +993,9 @@ class Window(QMainWindow):
         self.job_tracks = {}
         self.track_attempts = {}
         self.local_write = 0.0
+        self.update_ready = None        # a newer release the user has not been asked about yet
+        self.update_check = self.update_install = None
+        self.finish_update = None       # command main() starts after everything is closed
         self.pending = []               # clicks the worker has not carried out yet, oldest first
         self.row_signatures = []
         self.metadata = MetadataLoader(self)
@@ -1185,9 +1189,10 @@ class Window(QMainWindow):
         layout.addLayout(bottom)
 
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
-        self.tray.setToolTip('Soulseek Playlists')
+        self.tray.setToolTip(f'Soulseek Playlists {VERSION}')
         menu = QMenu()
         menu.addAction(tr('Uygulamayı göster')).triggered.connect(self.reveal)
+        menu.addAction(tr('Güncellemeleri denetle')).triggered.connect(lambda: self.check_updates(manual=True))
         menu.addAction(tr('Tamamen çık')).triggered.connect(self.quit_app)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(lambda why: self.reveal() if why in (
@@ -1804,6 +1809,76 @@ class Window(QMainWindow):
             user32.SetForegroundWindow(handle)
         self.raise_()
         self.activateWindow()
+        if self.update_ready:
+            QTimer.singleShot(300, self.offer_update)
+
+    # ---------------------------------------------------------------- updates
+    def check_updates(self, manual=False):
+        if self.update_check is not None and self.update_check.isRunning():
+            return
+        if manual:
+            self.reveal()
+        self.update_check = UpdateCheck(self)
+        self.update_check.found.connect(lambda release: self.update_found(release, manual))
+        if manual:
+            self.update_check.nothing.connect(lambda text: QMessageBox.information(self, tr('Güncelleme'), text))
+        self.update_check.start()
+
+    def update_found(self, release, manual):
+        if not manual and self.preferences.value('skipped_update', '') == release['version']:
+            return
+        self.update_ready = release
+        if self.isVisible():
+            self.offer_update()
+        else:
+            self.tray.showMessage(tr('Yeni sürüm var'), tr('Soulseek Playlists {version} hazır. Kurmak için pencereyi açın.').format(
+                version=release['version']), QSystemTrayIcon.MessageIcon.Information, 10000)
+
+    def offer_update(self):
+        release, self.update_ready = self.update_ready, None
+        if not release or self.quitting:
+            return
+        automatic = install_kind() == 'git' or (install_kind() == 'package' and release['url'])
+        box = QMessageBox(self)
+        box.setWindowTitle(tr('Yeni sürüm var'))
+        box.setText(tr('Soulseek Playlists {new} çıktı. Sizde {old} var. Güncelleyeyim mi?').format(
+            new=release['version'], old=VERSION))
+        box.setInformativeText(tr('Ayarlarınız, playlistleriniz ve inen dosyalar korunur. Uygulama bir kez kapanıp açılır.')
+                               if automatic else tr('Bu kurulum kendini güncelleyemiyor; indirme sayfası açılacak.'))
+        yes = box.addButton(tr('Güncelle') if automatic else tr('Sayfayı aç'), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(tr('Sonra'), QMessageBox.ButtonRole.RejectRole)
+        skip = box.addButton(tr('Bu sürümü atla'), QMessageBox.ButtonRole.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is skip:
+            self.preferences.setValue('skipped_update', release['version'])
+        elif box.clickedButton() is yes:
+            if automatic:
+                self.start_update(release)
+            else:
+                QDesktopServices.openUrl(QUrl(release['page']))
+
+    def start_update(self, release):
+        dialog = QProgressDialog(tr('Güncelleme indiriliyor…'), None, 0, 100, self)
+        dialog.setWindowTitle(tr('Güncelleme'))
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setValue(0)
+        self.update_install = UpdateInstall(release, self.root, self)
+        self.update_install.progress.connect(dialog.setValue)
+
+        def ready(command):
+            dialog.setLabelText(tr('Uygulama kapanıp yeni sürümle açılacak…'))
+            self.finish_update = command
+            self.quit_app()
+
+        def failed(message):
+            dialog.close()
+            QMessageBox.warning(self, tr('Güncelleme'), message)
+        self.update_install.ready.connect(ready)
+        self.update_install.failed.connect(failed)
+        self.update_install.start()
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1907,10 +1982,21 @@ def main():
     if '--minimized' not in sys.argv:
         window.show()
         QTimer.singleShot(0, window.reveal)
+    if config.get('check_updates', True) and '--lifecycle-check' not in sys.argv:
+        QTimer.singleShot(4000, window.check_updates)
     result = app.exec()
+    for thread in (window.update_check, window.update_install):
+        if thread is not None:
+            thread.wait(20000)
     worker.requestInterruption()
     worker.wait()
     lock.unlock()
+    if window.finish_update:
+        from slskd_runtime import external_environment, external_library_search
+        with external_library_search():
+            subprocess.Popen(window.finish_update, cwd=str(root), env=external_environment(), close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     return result
 
 

@@ -31,6 +31,9 @@ dönüşümü açılır. slskd'de bir klasör paylaşmanız önerilir; birçok k
 olmayanlara dosya vermez (slskd.yml içinde shares: directories:).
 Pencereyi kapatmak tepsiye küçültür. Tamamen durdurmak için tepsi menüsünden **Tamamen çık** seçin.
 
+Uygulama açılışta GitHub'da yeni sürüm olup olmadığına bakar ve kurmadan önce sorar; indirilen paket
+doğrulanır, ayarlar ve playlistler korunur. İstemezseniz Ayarlar'dan kapatın.
+
 Ayarlar ve iş geçmişi `%LOCALAPPDATA%\SoulseekPlaylists` altında tutulur.
 Program klasörünü güncellerken bu veri klasörünü silmeyin. Eski C:\SoulseekAuto kurulumu
 kendi verileriyle çalışmaya devam eder; paylaşım EXE'si onun işlerini otomatik kopyalamaz.

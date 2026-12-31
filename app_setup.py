@@ -227,6 +227,9 @@ class SetupDialog(QDialog):
         self.autostart = QCheckBox(tr('Windows açılışında tepside başlat'))
         self.autostart.setChecked(startup_script().is_file())
         form.addRow('', self.autostart)
+        self.updates = QCheckBox(tr('Açılışta yeni sürüm olup olmadığını kontrol et (GitHub)'))
+        self.updates.setChecked(bool(config.get('check_updates', True)))
+        form.addRow('', self.updates)
         if not ffmpeg:
             form.addRow('', QLabel(tr('ffmpeg bulunamadı: AIFF dönüşümü ve spektrum kontrolü kapalı. '
                                       '(winget install Gyan.FFmpeg)')))
@@ -287,6 +290,7 @@ class SetupDialog(QDialog):
         config['filename_template'] = self.filename_template.currentData()
         config['check_fake_lossless'] = self.check_fake.isChecked()
         config['rekordbox_xml'] = self.rekordbox.isChecked()
+        config['check_updates'] = self.updates.isChecked()
         config['language'] = self.language.currentData()
         folders = [p.strip() for p in self.library.text().split(';') if p.strip()]
         if any(not Path(p).is_dir() for p in folders):

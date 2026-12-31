@@ -13,11 +13,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SOURCE_FILES = (
     'playlist_app.py', 'playlist_core.py', 'matching.py', 'slskd_api.py', 'audio.py', 'store.py', 'engine.py',
-    'ocr.py', 'i18n.py',
+    'ocr.py', 'i18n.py', 'updater.py',
     'slskd_runtime.py', 'app_setup.py', 'package_check.py', 'package_lifecycle.py',
     'requirements.txt', 'requirements-gui.txt', 'requirements-build.txt', 'build_release.py',
-    'test_playlist.py', 'test_slskd_runtime.py', 'test_distribution.py', 'test_i18n.py', 'gui_smoke.py', 'live_search_check.py',
-    'PAYLASIM.md', 'GUI-KULLANIM.md', 'LICENSE',
+    'test_playlist.py', 'test_slskd_runtime.py', 'test_distribution.py', 'test_i18n.py', 'test_updater.py', 'gui_smoke.py', 'live_search_check.py',
+    'PAYLASIM.md', 'GUI-KULLANIM.md', 'LICENSE', 'soulseek-playlists.ico',
 )
 
 
@@ -41,6 +41,7 @@ def main():
         shutil.copy2(ROOT / name, source / name)
     subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean',
         '--onedir', '--windowed', '--name', 'Soulseek Playlists',
+        '--icon', str(source / 'soulseek-playlists.ico'),
         '--collect-submodules', 'mutagen', '--collect-submodules', 'rapidfuzz',
         '--distpath', str(release / 'dist'), '--workpath', str(release / 'build'),
         '--specpath', str(release), str(source / 'playlist_app.py')],

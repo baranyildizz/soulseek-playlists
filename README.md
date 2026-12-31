@@ -29,6 +29,7 @@ This beta is not code-signed, so Windows may show a security warning. Try it fir
 - **Uses your library.** Tracks already on your computer are copied instead of downloaded.
 - **Handles an unreliable network.** Overlong searches keep the results they received, unreachable peers are retried later without using up attempts, at most five requests are open per user, and refusals ("too many files", bans) are respected. If Soulseek returns nothing at all for a while, tracks are searched again instead of being marked as not found.
 - **Responds at once.** Clicks show ⏳ until they are carried out; select several playlists with Shift/Ctrl to pause or start them together.
+- **Updates itself.** At start it checks GitHub for a new version and asks before installing; the download is verified and settings are kept. Can be turned off in Settings.
 - **Clean interface.** Filter buttons, a details panel (candidates with differing versions highlighted, manual search, name fixing), tray mode, notifications, dark theme.
 
 ## Running from source
@@ -44,9 +45,11 @@ Install the dependencies with `pip install -r requirements-gui.txt` on Python 3.
 | `store.py` | SQLite schema and records |
 | `engine.py` | Searching, peer choice, transfer tracking, delivery |
 | `i18n.py` | Turkish / English interface text |
+| `updater.py` | Update check, verified download, swap and restart |
+| `installer/`, `build_usb.py` | One-click installer for a USB stick (with slskd) |
 | `playlist_app.py`, `app_setup.py` | Qt interface and settings |
 
-Tests: `python -m unittest test_playlist test_slskd_runtime test_distribution test_i18n` and `python gui_smoke.py`. A download-free search against a running slskd: `python live_search_check.py "Artist - Title"`. To build the Windows package, use `requirements-build.txt` and `python build_release.py`.
+Tests: `python -m unittest test_playlist test_slskd_runtime test_distribution test_i18n test_updater` and `python gui_smoke.py`. A download-free search against a running slskd: `python live_search_check.py "Artist - Title"`. To build the Windows package, use `requirements-build.txt` and `python build_release.py`.
 
 A macOS version is not available yet; starting slskd, paths and packaging need platform-specific work.
 
